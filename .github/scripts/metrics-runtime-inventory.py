@@ -134,14 +134,14 @@ def observe(env, temporary, progress, run=bounded_run):
     require(hashlib.sha256(Path("Caddyfile").read_bytes()).hexdigest() == CADDY_HASH)
     private_file(temporary / "key", env["VPS_SSH_KEY"])
     private_file(temporary / "known_hosts", env["VPS_KNOWN_HOSTS"])
-    private_file(temporary / "yc-key.json", env["YC_SA_KEY_JSON"])
+    key = json.loads(env["YC_SA_KEY_JSON"])
+    require(type(key) is dict)
     # A private config file isolates YC from any preexisting profile and credentials.
-    profile = ("current: inventory\nprofiles:\n  inventory:\n"
-               "    service-account-key: " + json.dumps(str(temporary / "yc-key.json")) + "\n"
-               "    cloud-id: " + json.dumps(env["YC_CLOUD_ID"]) + "\n"
-               "    folder-id: " + json.dumps(env["YC_FOLDER_ID"]) + "\n")
+    profile = json.dumps({"current": "inventory", "profiles": {"inventory": {
+        "service-account-key": key, "cloud-id": env["YC_CLOUD_ID"],
+        "folder-id": env["YC_FOLDER_ID"]}}})
     private_file(temporary / "yc.yaml", profile)
-    yc = [str(Path.home() / "yandex-cloud/bin/yc"), "--config-path", str(temporary / "yc.yaml")]
+    yc = [str(Path.home() / "yandex-cloud/bin/yc"), "--config", str(temporary / "yc.yaml")]
     child_env = {"PATH": os.defpath, "HOME": str(temporary), "LANG": "C.UTF-8"}
 
     def command(argv, **kwargs):
@@ -389,7 +389,8 @@ def self_test():
 
     env = {name: "synthetic-" + name.lower() for name in SECRETS}
     env.update(VPS_HOST="fixture.invalid", VPS_USER="deploy",
-               VPS_DEPLOY_PATH="/fixture", WRITER_URL="https://canary.invalid")
+               VPS_DEPLOY_PATH="/fixture", WRITER_URL="https://canary.invalid",
+               YC_SA_KEY_JSON=json.dumps({"private_key": "synthetic-private-key"}))
     commands, files = [], {}
 
     def fake_command(argv, data=None, **kwargs):
@@ -398,7 +399,7 @@ def self_test():
         assert not any(env[name] in " ".join(argv) for name in (
             "VPS_SSH_KEY", "VPS_KNOWN_HOSTS", "YC_SA_KEY_JSON", "YC_FOLDER_ID", "WRITER_URL"))
         if argv[0].endswith("/yc"):
-            assert argv[:3] == ["/runner/yandex-cloud/bin/yc", "--config-path",
+            assert argv[:3] == ["/runner/yandex-cloud/bin/yc", "--config",
                                "/private-fixture/yc.yaml"]
             if argv[3:6] == ["serverless", "container", "get"]:
                 assert argv[6:] == ["--name", "linka-plays-metric-collector", "--format", "json"]
@@ -434,7 +435,23 @@ def self_test():
         assert observed_host == host and observed_cloud == cloud and progress["phase"] == "cloud_after"
         assert len(commands) == 6 and sum("-MNf" in c for c in commands) == 1
         assert commands[-2][-3:] == ["-O", "exit", "deploy@fixture.invalid"]
-        assert set(files) == {"key", "known_hosts", "yc-key.json", "yc.yaml"}
+        assert set(files) == {"key", "known_hosts", "yc.yaml"}
+        cases += 1
+        profile = json.loads(files["yc.yaml"])
+        assert profile == {"current": "inventory", "profiles": {"inventory": {
+            "service-account-key": json.loads(env["YC_SA_KEY_JSON"]),
+            "cloud-id": env["YC_CLOUD_ID"], "folder-id": env["YC_FOLDER_ID"]}}}
+        assert type(profile["profiles"]["inventory"]["service-account-key"]) is dict
+        assert all(c[1:3] == ["--config", "/private-fixture/yc.yaml"]
+                   for c in commands if c[0].endswith("/yc"))
+        before_commands = len(commands)
+        try:
+            observe({**env, "YC_SA_KEY_JSON": json.dumps("/synthetic/key.json")},
+                    Path("/private-fixture"), {}, fake_command)
+            assert False
+        except Failure:
+            pass
+        assert len(commands) == before_commands
         cases += 1
         commands.clear()
 
