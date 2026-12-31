@@ -96,7 +96,7 @@ def ssh_target(host, user):
 
 
 def private_file(path, content):
-    with path.open("x", encoding="utf-8", opener=lambda p, f: os.open(p, f, 0o600)) as stream:
+    with open(path, "x", encoding="utf-8", opener=lambda p, f: os.open(p, f, 0o600)) as stream:
         stream.write(content)
     return path
 
@@ -258,6 +258,20 @@ def self_test():
     import ast
 
     cases = 0
+    with tempfile.TemporaryDirectory(prefix="metrics-private-file-self-test-") as directory:
+        path = Path(directory) / "synthetic.txt"
+        assert private_file(path, "synthetic-only\n") == path
+        assert path.stat().st_mode & 0o7777 == 0o600
+        original = path.read_bytes()
+        assert original == b"synthetic-only\n"
+        try:
+            private_file(path, "replacement")
+            assert False
+        except FileExistsError:
+            pass
+        assert path.read_bytes() == original
+    assert not Path(directory).exists()
+    cases += 1
     assert ssh_target("example.invalid", "deploy") == "deploy@example.invalid"
     for host, user in (("-oProxyCommand=x", "a"), ("a;id", "a"), ("a", "a b"), ("a", "-root")):
         try:
