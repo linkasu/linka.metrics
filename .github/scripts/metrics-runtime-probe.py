@@ -83,8 +83,26 @@ def bounded_run(argv, data=None, timeout=20, env=None):
                             if sum(map(len, buffers.values())) > LIMIT:
                                 raise Failure("output_limit", 1)
             code = process.wait(timeout=max(0.01, deadline - time.monotonic()))
-            if code or buffers[process.stderr]:
-                raise Failure("command", code or 1)
+            if code:
+                phase = "command"
+                if Path(argv[0]).name == "ssh":
+                    phase = "ssh_transport_other"
+                    message = bytes(buffers[process.stderr]).lower()
+                    for kind, patterns in (
+                            ("ssh_host_key_mismatch", (b"remote host identification has changed",
+                                                      b"host key verification failed")),
+                            ("ssh_key_invalid", (b"invalid format", b"error in libcrypto",
+                                                 b"unprotected private key file", b"bad permissions")),
+                            ("ssh_auth_rejected", (b"permission denied (publickey",
+                                                   b"no supported authentication methods available")),
+                            ("network_failure", (b"connection refused", b"connection timed out",
+                                                 b"operation timed out", b"no route to host",
+                                                 b"network is unreachable", b"could not resolve hostname",
+                                                 b"connection reset by peer"))):
+                        if any(pattern in message for pattern in patterns):
+                            phase = kind
+                            break
+                raise Failure(phase, code)
             try:
                 return buffers[process.stdout].decode("utf-8")
             except UnicodeError:
@@ -601,9 +619,19 @@ def self_test():
         def select(self, timeout):
             return [(SimpleNamespace(fileobj=pipe), 1) for pipe in self.pipes]
 
-    for code, stdout, stderr, expected in (
-            (0, b"{}", b"", None), (7, b"", b"canary stderr", "command"),
-            (0, b"x" * (LIMIT + 1), b"", "output_limit")):
+    for executable, code, stdout, stderr, expected in (
+            ("synthetic-command", 0, b"{}", b"", None),
+            ("synthetic-command", 7, b"", b"canary Permission denied (publickey)", "command"),
+            ("synthetic-command", 0, b"x" * (LIMIT + 1), b"", "output_limit"),
+            ("synthetic-command", 0, b"{}", b"secret-canary warning", None),
+            ("/usr/bin/ssh", 0, b"{}", b"secret-canary close warning", None),
+            ("/usr/bin/ssh", 255, b"", b"canary Permission denied (publickey)", "ssh_auth_rejected"),
+            ("/usr/bin/ssh", 255, b"", b"canary Host key verification failed.", "ssh_host_key_mismatch"),
+            ("/usr/bin/ssh", 255, b"", b"Load key canary: invalid format\nPermission denied (publickey)",
+             "ssh_key_invalid"),
+            ("/usr/bin/ssh", 255, b"", b"canary Connection timed out", "network_failure"),
+            ("/usr/bin/ssh", 255, b"", b"canary unknown failure", "ssh_transport_other"),
+            ("/usr/bin/ssh", 0, b"{}", b"x" * (LIMIT + 1), "output_limit")):
         process = Process(code)
         chunks = {11: [stdout, b""], 12: [stderr, b""]}
         with patch.object(subprocess, "Popen", return_value=process) as popen, \
@@ -611,12 +639,15 @@ def self_test():
                 patch.object(os, "set_blocking"), \
                 patch.object(os, "read", side_effect=lambda fd, n: chunks[fd].pop(0)):
             try:
-                assert bounded_run(["synthetic-command"]) == "{}"
+                assert bounded_run([executable]) == "{}"
                 assert expected is None
             except Failure as error:
                 assert error.phase == expected
                 assert "canary" not in str(error)
-            assert popen.call_args.args[0] == ["synthetic-command"]
+                assert not hasattr(error, "stderr")
+                if code:
+                    assert error.code == code
+            assert popen.call_args.args[0] == [executable]
         cases += 1
     print(f"probe self-test: {cases} scenario groups passed")
 

@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   inventory:
-    if: github.repository == 'linkasu/linka.metrics' && github.ref == 'refs/heads/build/metrics-runtime-inventory-20261231'
+    if: github.repository == 'linkasu/linka.metrics' && github.ref == 'refs/heads/build/metrics-runtime-inventory-20261231' && github.run_attempt == '1'
     runs-on: ubuntu-latest
     environment: production-vps
     timeout-minutes: 10

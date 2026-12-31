@@ -38,15 +38,21 @@ CLOUD_SCHEMA = {
     "cores": PROBE["NUMBER"], "core_fraction": PROBE["NUMBER"],
     "writer_url_matches_secret": PROBE["BOOL"], "unchanged": PROBE["BOOL"],
 }
+FAILURE_KINDS = ("none", "ssh_auth_rejected", "ssh_host_key_mismatch", "ssh_key_invalid",
+                 "network_failure", "ssh_transport_other", "known_host_missing", "unexpected")
 REPORT_SCHEMA = {
-    "schema_version": lambda x: type(x) is int and x == 1,
+    "schema_version": lambda x: type(x) is int and x == 2,
     "source_sha": lambda x: type(x) is str and re.fullmatch(r"[a-f0-9]{40}", x) is not None,
     "baseline_sha": lambda x: x == BASELINE,
     "run_id": lambda x: type(x) is str and re.fullmatch(r"[0-9]{1,20}", x) is not None,
     "run_attempt": lambda x: type(x) is str and re.fullmatch(r"[0-9]{1,5}", x) is not None,
     "status": lambda x: x in ("observed", "partial", "failure"),
-    "phase": lambda x: x in ("initialize", "cloud_before", "ssh", "cloud_after", "complete"),
+    "phase": lambda x: x in ("initialize", "cloud_before", "ssh_preflight", "ssh_connect",
+                           "ssh_probe", "ssh_close", "cloud_after", "complete"),
     "exit_code": lambda x: type(x) is int and -255 <= x <= 255,
+    "failure_kind": lambda x: type(x) is str and x in FAILURE_KINDS,
+    "ssh_preflight": {"key_parse_ok": PROBE["BOOL"], "known_host_match": PROBE["BOOL"],
+                      "connection_attempted": PROBE["BOOL"]},
     "scopes": lambda x: x == SCOPES,
     "host": lambda x: x is None or PROBE["validate_host"](x),
     "cloud": lambda x: x is None or valid_subtree(x, CLOUD_SCHEMA),
@@ -132,8 +138,8 @@ def observe(env, temporary, progress, run=bounded_run):
         require(env.get(name))
     target = ssh_target(env["VPS_HOST"], env["VPS_USER"])
     require(hashlib.sha256(Path("Caddyfile").read_bytes()).hexdigest() == CADDY_HASH)
-    private_file(temporary / "key", env["VPS_SSH_KEY"])
-    private_file(temporary / "known_hosts", env["VPS_KNOWN_HOSTS"])
+    private_file(temporary / "key", env["VPS_SSH_KEY"] + "\n")
+    private_file(temporary / "known_hosts", env["VPS_KNOWN_HOSTS"] + "\n")
     key = json.loads(env["YC_SA_KEY_JSON"])
     require(type(key) is dict)
     # A private config file isolates YC from any preexisting profile and credentials.
@@ -147,6 +153,20 @@ def observe(env, temporary, progress, run=bounded_run):
     def command(argv, **kwargs):
         return run(argv, env=child_env, **kwargs)
 
+    progress["phase"] = "ssh_preflight"
+    preflight = progress["ssh_preflight"]
+    try:
+        command(["/usr/bin/ssh-keygen", "-y", "-P", "", "-f", str(temporary / "key")])
+    except Failure as error:
+        raise Failure("ssh_key_invalid", error.code) from None
+    preflight["key_parse_ok"] = True
+    try:
+        command(["/usr/bin/ssh-keygen", "-F", env["VPS_HOST"],
+                 "-f", str(temporary / "known_hosts")])
+    except Failure as error:
+        raise Failure("known_host_missing", error.code) from None
+    preflight["known_host_match"] = True
+    progress["phase"] = "cloud_before"
     container = json.loads(command(yc + ["serverless", "container", "get", "--name",
                                         "linka-plays-metric-collector", "--format", "json"]))
     container_id = container["id"]
@@ -154,7 +174,6 @@ def observe(env, temporary, progress, run=bounded_run):
             and container.get("folder_id") == env["YC_FOLDER_ID"])
     require(CLOUD_SCHEMA["container_id"](container_id))
     before = active_revision(command, yc, container_id)
-    progress["phase"] = "ssh"
     # A separate /tmp socket directory avoids Unix socket path length limits.
     with tempfile.TemporaryDirectory(prefix="metrics-ssh-", dir="/tmp") as sockets:
         os.chmod(sockets, 0o700)
@@ -171,6 +190,8 @@ def observe(env, temporary, progress, run=bounded_run):
                "-o", "ControlPath=" + str(Path(sockets) / "master")]
         opened = False
         try:
+            progress["phase"] = "ssh_connect"
+            preflight["connection_attempted"] = True
             command(ssh + ["-o", "ControlMaster=yes", "-o", "ControlPersist=no",
                            "-MNf", target])
             opened = True
@@ -178,13 +199,17 @@ def observe(env, temporary, progress, run=bounded_run):
                       "expected_writer_url": env["WRITER_URL"],
                       "caddy_hash": CADDY_HASH}
             program = "CONFIG = " + repr(config) + "\n" + PROBE_PATH.read_text()
+            progress["phase"] = "ssh_probe"
             host = json.loads(command(ssh + ["-o", "ControlMaster=no", "-o", "ProxyCommand=false",
                                             target, "python3 -"],
                                       data=program, timeout=180))
             PROBE["validate_host"](host)
         finally:
             if opened:
-                command(ssh + ["-O", "exit", target], timeout=10)
+                previous_phase = progress["phase"]
+                progress["phase"] = "ssh_close"
+                command(ssh + ["-o", "ProxyCommand=false", "-O", "exit", target], timeout=10)
+                progress["phase"] = previous_phase
     progress["phase"] = "cloud_after"
     after = active_revision(command, yc, container_id)
     cloud = cloud_result(container_id, before, after, env["WRITER_URL"])
@@ -207,10 +232,13 @@ def complete(host, cloud):
 def main():
     env = os.environ
     report = {
-        "schema_version": 1, "source_sha": env.get("GITHUB_SHA", ""),
+        "schema_version": 2, "source_sha": env.get("GITHUB_SHA", ""),
         "baseline_sha": BASELINE, "run_id": env.get("GITHUB_RUN_ID", ""),
         "run_attempt": env.get("GITHUB_RUN_ATTEMPT", ""), "status": "failure",
         "phase": "initialize", "exit_code": 1, "scopes": SCOPES, "host": None, "cloud": None,
+        "failure_kind": "none",
+        "ssh_preflight": {"key_parse_ok": False, "known_host_match": False,
+                          "connection_attempted": False},
     }
     destination = None
     try:
@@ -221,7 +249,8 @@ def main():
         candidate.mkdir(mode=0o700)
         destination = candidate
         require(env.get("GITHUB_REPOSITORY") == "linkasu/linka.metrics"
-                and env.get("GITHUB_REF") == "refs/heads/build/metrics-runtime-inventory-20261231")
+                and env.get("GITHUB_REF") == "refs/heads/build/metrics-runtime-inventory-20261231"
+                and env.get("GITHUB_RUN_ATTEMPT") == "1")
         report["phase"] = "cloud_before"
         with tempfile.TemporaryDirectory(prefix="metrics-private-", dir=root) as directory:
             os.chmod(directory, 0o700)
@@ -231,16 +260,17 @@ def main():
                       exit_code=0 if complete(host, cloud) else 1)
     except Failure as error:
         report.update(status="failure", exit_code=max(-255, min(255, error.code)),
-                      host=None, cloud=None)
+                      host=None, cloud=None,
+                      failure_kind=error.phase if error.phase in FAILURE_KINDS[1:] else "unexpected")
     except Exception:
-        report.update(status="failure", exit_code=1, host=None, cloud=None)
+        report.update(status="failure", exit_code=1, host=None, cloud=None, failure_kind="unexpected")
     if destination is None:
         return 1
     try:
         try:
             text = encode_report(report, secret_material(env))
         except Exception:
-            report.update(status="failure", exit_code=1, host=None, cloud=None)
+            report.update(status="failure", exit_code=1, host=None, cloud=None, failure_kind="unexpected")
             text = encode_report(report, secret_material(env))
         private_file(destination / "result.json", text + "\n")
         with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
@@ -280,13 +310,18 @@ def self_test():
         except Failure:
             pass
     cases += 1
-    report = {"schema_version": 1, "source_sha": "a" * 40, "baseline_sha": BASELINE,
+    report = {"schema_version": 2, "source_sha": "a" * 40, "baseline_sha": BASELINE,
               "run_id": "123", "run_attempt": "1", "status": "failure",
               "phase": "initialize", "exit_code": 1, "scopes": SCOPES,
-              "host": None, "cloud": None}
+              "host": None, "cloud": None, "failure_kind": "none",
+              "ssh_preflight": {"key_parse_ok": False, "known_host_match": False,
+                                "connection_attempted": False}}
     assert json.loads(encode_report(report, ["canary-secret"])) == report
     for altered, secrets in (({**report, "extra": "canary"}, []),
-                             (report, ["a" * 40]), ({**report, "raw_stderr": "secret"}, [])):
+                             (report, ["a" * 40]), ({**report, "raw_stderr": "secret"}, []),
+                             ({**report, "failure_kind": "secret-canary"}, []),
+                             ({**report, "public_key": "synthetic-public-key-canary"}, []),
+                             ({**report, "known_hosts": "synthetic-known-host-canary"}, [])):
         try:
             encode_report(altered, secrets)
             assert False
@@ -398,7 +433,15 @@ def self_test():
         assert kwargs["env"] == {"PATH": os.defpath, "HOME": "/private-fixture", "LANG": "C.UTF-8"}
         assert not any(env[name] in " ".join(argv) for name in (
             "VPS_SSH_KEY", "VPS_KNOWN_HOSTS", "YC_SA_KEY_JSON", "YC_FOLDER_ID", "WRITER_URL"))
+        if argv[0] == "/usr/bin/ssh-keygen":
+            if argv[1] == "-y":
+                assert argv == ["/usr/bin/ssh-keygen", "-y", "-P", "", "-f", "/private-fixture/key"]
+                return "synthetic-public-key-canary"
+            assert argv == ["/usr/bin/ssh-keygen", "-F", "fixture.invalid",
+                            "-f", "/private-fixture/known_hosts"]
+            return "synthetic-known-host-canary"
         if argv[0].endswith("/yc"):
+            assert [c[0] for c in commands[:2]] == ["/usr/bin/ssh-keygen"] * 2
             assert argv[:3] == ["/runner/yandex-cloud/bin/yc", "--config",
                                "/private-fixture/yc.yaml"]
             if argv[3:6] == ["serverless", "container", "get"]:
@@ -411,6 +454,8 @@ def self_test():
         assert argv[0] == "/usr/bin/ssh"
         assert "StrictHostKeyChecking=yes" in argv and "UpdateHostKeys=no" in argv
         assert "ForwardAgent=no" in argv and "IdentitiesOnly=yes" in argv
+        assert "ConnectionAttempts=1" in argv and "IdentityAgent=none" in argv
+        assert "ControlPath=/tmp/synthetic-socket/master" in argv
         if argv[-1] == "python3 -":
             assert "ControlMaster=no" in argv and "ProxyCommand=false" in argv
             supplied = ast.literal_eval(data.splitlines()[0].removeprefix("CONFIG = "))
@@ -419,6 +464,8 @@ def self_test():
             return json.dumps(host)
         assert argv[-3:] in (["ControlPersist=no", "-MNf", "deploy@fixture.invalid"],
                              ["-O", "exit", "deploy@fixture.invalid"])
+        if "-O" in argv:
+            assert "ProxyCommand=false" in argv and "exit" in argv
         return ""
 
     # No real files, chmod, subprocesses or network in this orchestration test.
@@ -430,12 +477,19 @@ def self_test():
                          side_effect=lambda **kw: nullcontext("/tmp/synthetic-socket")), \
             patch.object(os, "chmod"), \
             patch.dict(globals(), private_file=lambda path, value: files.update({path.name: value})):
-        progress = {}
+        progress = deepcopy(report)
         observed_host, observed_cloud = observe(env, Path("/private-fixture"), progress, fake_command)
         assert observed_host == host and observed_cloud == cloud and progress["phase"] == "cloud_after"
-        assert len(commands) == 6 and sum("-MNf" in c for c in commands) == 1
+        assert len(commands) == 8 and sum("-MNf" in c for c in commands) == 1
         assert commands[-2][-3:] == ["-O", "exit", "deploy@fixture.invalid"]
         assert set(files) == {"key", "known_hosts", "yc.yaml"}
+        assert files["key"] == env["VPS_SSH_KEY"] + "\n"
+        assert files["known_hosts"] == env["VPS_KNOWN_HOSTS"] + "\n"
+        assert all(progress["ssh_preflight"].values())
+        assert len([c for c in commands if c[0] == "/usr/bin/ssh"]) == 3
+        encoded = encode_report({**positive, "ssh_preflight": progress["ssh_preflight"]},
+                                secret_material(env))
+        assert "synthetic-public-key-canary" not in encoded and "synthetic-known-host-canary" not in encoded
         cases += 1
         profile = json.loads(files["yc.yaml"])
         assert profile == {"current": "inventory", "profiles": {"inventory": {
@@ -455,19 +509,67 @@ def self_test():
         cases += 1
         commands.clear()
 
+        for failing_mode, kind, expected_flags in (
+                ("-y", "ssh_key_invalid", {"key_parse_ok": False, "known_host_match": False,
+                                          "connection_attempted": False}),
+                ("-F", "known_host_missing", {"key_parse_ok": True, "known_host_match": False,
+                                             "connection_attempted": False})):
+            progress = deepcopy(report)
+
+            def preflight_denied(argv, **kwargs):
+                if argv[0] == "/usr/bin/ssh-keygen" and argv[1] == failing_mode:
+                    commands.append(argv)
+                    raise Failure("command", 1)
+                return fake_command(argv, **kwargs)
+
+            try:
+                observe(env, Path("/private-fixture"), progress, preflight_denied)
+                assert False
+            except Failure as error:
+                assert error.phase == kind
+            assert progress["phase"] == "ssh_preflight"
+            assert progress["ssh_preflight"] == expected_flags
+            assert all(c[0] == "/usr/bin/ssh-keygen" for c in commands)
+            assert len(commands) == (1 if failing_mode == "-y" else 2)
+            commands.clear()
+            cases += 1
+
         def denied(argv, **kwargs):
             if argv[-1] == "python3 -":
                 commands.append(argv)
-                raise Failure("command", 13)
+                raise Failure("ssh_transport_other", 13)
             return fake_command(argv, **kwargs)
 
+        progress = deepcopy(report)
         try:
-            observe(env, Path("/private-fixture"), {}, denied)
+            observe(env, Path("/private-fixture"), progress, denied)
             assert False
         except Failure as error:
             assert error.code == 13
         assert commands[-1][-3:] == ["-O", "exit", "deploy@fixture.invalid"]
-        assert len(commands) == 5
+        assert len(commands) == 7 and all(progress["ssh_preflight"].values())
+        assert progress["phase"] == "ssh_probe"
+        assert sum("-MNf" in c for c in commands) == 1
+        cases += 1
+        commands.clear()
+
+        def connect_denied(argv, **kwargs):
+            if "-MNf" in argv:
+                assert progress["phase"] == "ssh_connect"
+                assert progress["ssh_preflight"]["connection_attempted"]
+                commands.append(argv)
+                raise Failure("ssh_auth_rejected", 255)
+            return fake_command(argv, **kwargs)
+
+        progress = deepcopy(report)
+        try:
+            observe(env, Path("/private-fixture"), progress, connect_denied)
+            assert False
+        except Failure as error:
+            assert error.phase == "ssh_auth_rejected" and error.code == 255
+        assert len(commands) == 5 and commands[-1][-2] == "-MNf"
+        assert sum(c[0] == "/usr/bin/ssh" for c in commands) == 1
+        assert all(progress["ssh_preflight"].values())
         cases += 1
 
     ci_env = {**env, "GITHUB_SHA": "a" * 40, "GITHUB_RUN_ID": "123",
@@ -482,19 +584,50 @@ def self_test():
         assert main() == 1
         namespace["private_file"].assert_not_called()
     cases += 1
+    for kind in ("command",) + FAILURE_KINDS[1:] + ("secret-canary", "native"):
+        saved = {}
+        preflight_failure = kind in ("ssh_key_invalid", "known_host_missing")
+        expected_phase = "ssh_preflight" if preflight_failure else "ssh_connect"
+        expected_flags = {"key_parse_ok": kind != "ssh_key_invalid",
+                          "known_host_match": not preflight_failure,
+                          "connection_attempted": not preflight_failure}
+
+        def failed_observe(env, temporary, progress):
+            progress["phase"] = expected_phase
+            progress["ssh_preflight"].update(expected_flags)
+            if kind == "native":
+                raise ValueError("secret-canary")
+            raise Failure(kind, 7)
+
+        with patch.dict(os.environ, ci_env, clear=True), \
+                patch.object(Path, "resolve", lambda self, strict=False: self), \
+                patch.object(Path, "mkdir"), patch.object(os, "chmod"), \
+                patch.object(tempfile, "TemporaryDirectory", return_value=nullcontext("/private-fixture")), \
+                patch("builtins.open", mock_open()) as output, \
+                patch.dict(globals(), observe=failed_observe,
+                           private_file=lambda path, text: saved.update({str(path): text})):
+            expected_code = 1 if kind == "native" else 7
+            assert main() == expected_code
+            text = saved["/runner-temp/metrics-runtime-inventory-123-1/result.json"]
+            failed = json.loads(text)
+            assert failed["status"] == "failure" and failed["host"] is None
+            assert failed["exit_code"] == expected_code and failed["phase"] == expected_phase
+            assert failed["failure_kind"] == (kind if kind in FAILURE_KINDS[1:] else "unexpected")
+            assert failed["ssh_preflight"] == expected_flags and "secret-canary" not in text
+            assert len(saved) == 1
+            output().write.assert_called_once_with("created=true\n")
+        cases += 1
     saved = {}
-    with patch.dict(os.environ, ci_env, clear=True), \
+    with patch.dict(os.environ, {**ci_env, "GITHUB_RUN_ATTEMPT": "2"}, clear=True), \
             patch.object(Path, "resolve", lambda self, strict=False: self), \
-            patch.object(Path, "mkdir"), patch.object(os, "chmod"), \
-            patch.object(tempfile, "TemporaryDirectory", return_value=nullcontext("/private-fixture")), \
-            patch("builtins.open", mock_open()) as output, \
-            patch.dict(globals(), observe=Mock(side_effect=Failure("command", 7)),
-                       private_file=lambda path, text: saved.update({str(path): text})):
-        assert main() == 7
-        failed = json.loads(saved["/runner-temp/metrics-runtime-inventory-123-1/result.json"])
-        assert failed["status"] == "failure" and failed["host"] is None and failed["exit_code"] == 7
-        assert len(saved) == 1
-        output().write.assert_called_once_with("created=true\n")
+            patch.object(Path, "mkdir"), patch("builtins.open", mock_open()), \
+            patch.dict(globals(), observe=Mock(),
+                       private_file=lambda path, text: saved.update({str(path): text})) as namespace:
+        assert main() == 1
+        namespace["observe"].assert_not_called()
+        failed = json.loads(saved["/runner-temp/metrics-runtime-inventory-123-2/result.json"])
+        assert failed["phase"] == "initialize"
+        assert not any(failed["ssh_preflight"].values())
     cases += 1
     print(f"controller self-test: {cases} scenario groups passed")
 
